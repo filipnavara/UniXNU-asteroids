@@ -544,10 +544,10 @@ vmm-present = 1
 "kern.maxvnodes" = 78848
 
 [os_overrides."ios-27.0.1-24A446".adt.product.string]
-# MobileGestalt builds ArtworkTraits from these (iPhone17,4: A18, P3 panel). Without them it answered only ArtworkDeviceScaleFactor and
+# MobileGestalt builds ArtworkTraits from these (iPhone17,4: A18; gamut sRGB, see below). Without them it answered only ArtworkDeviceScaleFactor and
 # CoreUI faulted on every catalog ("couldn't get 'kMGArtworkGraphicsFeatureSetClass' ... DeviceIdiom ... DisplayGamut").
 artwork-device-idiom = "phone"
-artwork-display-gamut = "P3"
+artwork-display-gamut = "sRGB"   # P3 made WebKit/SpringBoard render wide-color (XR) layers that NativeMetal cannot import (2026-12-09); scanout is 8-bit sRGB
 artwork-dynamic-displaymode = "0"
 graphics-featureset-class = "APPLE9"
 graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
