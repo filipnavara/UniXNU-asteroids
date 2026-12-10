@@ -55,6 +55,9 @@ extern "C" volatile unsigned nw_wifi_idle_ps;  // the module's: IMPS on (wifi-id
 extern "C" volatile unsigned nw_wifi_wmi_mem;  // the module's: answer the firmware's WMI host memory requests
 extern "C" int asteroids_modem_file(const char *path, uint8_t **data, size_t *size);
 extern "C" volatile int32_t native_wpss_stats[16];
+extern "C" void activity_recorder_start(void);   // ActivityRecorder.c (wifi-act=0: off)
+extern "C" void activity_recorder_freeze(void);
+extern "C" void activity_recorder_noc_qos(void);   // ActivityRecorder.c: log (noc-qos=1: apply) Linux's NoC QoS
 extern "C" volatile uint32_t nw_wifi_cpr_mv;  // the module's: the CX voltage the firmware asked for (QMI capability reply)
 extern "C" uint64_t nw_wifi_ddr_ranges[6];  // the module's: the host DDR ranges declared to the firmware (start, size pairs)
 extern "C" void _disable_preemption(void);
@@ -1064,6 +1067,7 @@ void wifiThread(void *, wait_result_t) {
             wpssDead = true;
             gLoudUntilMs = nowNs() / 1000000 + 180000;
             nw_wifi_debug_mask(0x20 | 0x40);  // ATH11K_DBG_BOOT | ATH11K_DBG_QMI for the recovery
+            activity_recorder_freeze();   // ActivityRecorder.c: the host's last 3 s, written out as `act` lines
             logf(3, "wifi: WPSS fatal (slave %x)", native_wpss_stats[3]);
             logRings("fatal");
             nw_wifi_remote_dump();  // the receive buffer the firmware's failed copy (wal_rx_fill_remote_pkt) last named
@@ -1184,6 +1188,9 @@ namespace {
 int readVfs(const char *name, uint8_t **data, size_t *size) {return asteroids_wifi_vfs_read(name, data, size);}
 }
 
+// ActivityRecorder.c's lines, into this log.
+extern "C" void asteroids_wifi_log_line(const char *line) {pLog(6, line);}
+
 // The WPSS start (WpssProbe.cpp asteroids_wpss_run) sets the WCN's sleep clock first.
 extern "C" int asteroids_wifi_sleep_clock(void) {return sleepClock();}
 
@@ -1192,6 +1199,8 @@ extern "C" void asteroids_wifi_probe(void) {
     if (!PE_parse_boot_argn("wifi", &mode, sizeof mode) || mode < 5 || native_wlan_stats[0]) return;
     native_wlan_lines = static_cast<char *>(IOMallocData(kLines * kLineBytes));
     if (native_wlan_lines) bzero(native_wlan_lines, kLines * kLineBytes);
+    activity_recorder_start();
+    activity_recorder_noc_qos();
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(StThread, -7);

@@ -550,7 +550,7 @@ for header in ('ShengGmuVotesSource.h', 'ShengGmuCommandDbSource.h', 'ShengGmuSo
     require((gmu_gen / header).is_file(), 'build/sheng-gmu/' + header + ' is missing; run prepare-asteroids-gmu-votes.py and prepare-asteroids-gmu.py first')
 vote_flags = ('-I', str(KITS), '-I', str(soc_kit), '-I', str(hfi_kit), '-I', str(gmu_gen))
 for stem, extra in [('CpuFreqProbe', ()), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
-                    ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen))),
+                    ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen), '-Os')),   # -Os: native code ends one page below the collection's __DATA (ActivityRecorder.c)
                     ('AsteroidsTouchProbe', ('-I', str(geni), '-I', str(KITS))),
                     ('GpuPowerProbe', adreno_flags + vote_flags)]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
@@ -590,6 +590,8 @@ WIFI = Path(os.environ.get('ATH11K_WIFI_DIR') or KITS.resolve().parent / 'driver
 require((WIFI / 'include/nw_abi.h').is_file(), f'{WIFI}: the Ath11kWifi module is missing')
 compile_cpp(KITS / 'AsteroidsWifi.cpp', board_dir / 'AsteroidsWifi.o', ('-I', str(WIFI / 'include'), '-I', str(KITS)))
 board_objects.append(board_dir / 'AsteroidsWifi.o')
+compile_c(KITS / 'ActivityRecorder.c', board_dir / 'ActivityRecorder.o')   # the 10 ms recorder AsteroidsWifi.cpp freezes at a WPSS fatal
+board_objects.append(board_dir / 'ActivityRecorder.o')
 compile_c(KITS / 'AsteroidsWifiFiles.c', board_dir / 'AsteroidsWifiFiles.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'AsteroidsWifiFiles.bsd.o')
 wifi_build = subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath11k-wifi.py'), str(WIFI), str(board_dir / 'ath11k-wifi')],
