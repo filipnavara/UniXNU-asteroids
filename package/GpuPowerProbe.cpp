@@ -639,10 +639,10 @@ int gmuWrAt(void *, uint32_t dword, uint32_t value) {
     ShengGmuIo &io = gColdDevice.io;
     return io.write32(io.cookie, ShengGmuCore, GPB_GMU_REG(dword), value);
 }
-// gpu-preempt: 0 one ring (the default: in one of two boots with gpu-preempt=2 asteroids-gpu-cp-aperture=1, 109 switches finished and
-// then ring 1's job stopped mid-IB with a switch pending, and this board has no GPU restart), 1 a second ring for the low and disabled queues, 2 the normal ones
-// there too, so the compositor's high-priority frames preempt app work. The driver splits the rings only in table mode 2 (the CP's table
-// switch, asteroids-gpu-cp-aperture=1). native_gpu_preempt: [0] setPreemption's status (0xff not asked), [1] CP_SW interrupts, [2] the
+// gpu-preempt: 0 one ring, 1 a second ring for the low and disabled queues, 2 (the default) the normal ones there too, so the compositor's
+// high-priority frames preempt app work. The driver splits the rings only in table mode 2 (the CP's table switch, asteroids-gpu-cp-aperture,
+// on by default). Every submission then starts from a reset context (NativeAdrenoRing): without it a job resumed after the other ring's
+// work stalled the GPU, and this board has no GPU restart. native_gpu_preempt: [0] setPreemption's status (0xff not asked), [1] CP_SW interrupts, [2] the
 // last such INT_0_STATUS, [3] ring 1 attach, [4..5] setPreempt of ring 0 / 1.
 extern "C" {volatile uint32_t native_gpu_preempt[8] = {0xff};}
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak_import));   // NativeAdrenoPublish.cpp
@@ -850,7 +850,7 @@ void cpStart() {
         ringWrite(nullptr, A810_CP_RB_RPTR_ADDR_BV + 1, uint32_t(bv_rptr >> 32))) {IOLog("ASTEROIDS GPU: cp BV rptr write failed\n"); return;}
     // The second ring and both rings' preemption state, before CP_SQE_CNTL as sheng's board: ring 1's memory (no CP_RB_* register; the CP
     // learns it from its record on a switch), then each ring's record, SMMU info page and BV read-pointer shadow. A failure keeps one ring.
-    gPreemptMode = bootArg("gpu-preempt", 0);
+    gPreemptMode = bootArg("gpu-preempt", 2);
     if (gPreemptMode == 1 || gPreemptMode == 2) {
         IOReturn st = gRing1.setRegisters(gen8);
         if (!st) st = gRing1.attachSecondary(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[9]), gGpuBuffers[9].bytes, gGpuBuffers[9].iova,
@@ -1205,8 +1205,8 @@ NativeAdrenoAbiDeviceInfo gDeviceInfo = {GPB_A810_CHIP_ID, GPB_A810_GMEM_BYTES, 
 // qcom_scm_set_gpu_smmu_aperture(0) (sheng's openCpAperture): the secure world opens the CP's aperture to the GPU's context bank 0, so
 // CP_SMMU_TABLE_UPDATE in the ring can switch the bank's page table (the driver's table mode 2, which it proves on one submission and
 // leaves for mode 1, the CPU's switch with the GPU idle, if the switch does not land). Asked first whether the call exists
-// (QCOM_SCM_INFO_IS_CALL_AVAIL). Off on this board unless asteroids-gpu-cp-aperture=1: mode 1 needs nothing of the secure world, and
-// the CP switch has not run on an A810. native_adreno_cp_aperture: [0] availability (x1, or 0x80000000|x0), [1] the call's x0.
+// (QCOM_SCM_INFO_IS_CALL_AVAIL). On by default (asteroids-gpu-cp-aperture=0 keeps mode 1, which needs nothing of the secure world): the
+// A810 passes the switch check, and ring preemption needs mode 2. native_adreno_cp_aperture: [0] availability (x1, or 0x80000000|x0), [1] the call's x0.
 extern "C" volatile uint32_t native_adreno_cp_aperture[4];
 void openCpAperture() {
     // ARM_SMCCC_CALL_VAL(STD, SMC_64, OWNER_SIP, svc << 8 | cmd): SVC_INFO 0x06 / IS_CALL_AVAIL 0x01, SVC_MP 0x0c / CP_SMMU_APERTURE_ID 0x1b.
@@ -1501,7 +1501,10 @@ void ucStart() {
     // vote, each ring's record and SMMU info page (GPU addresses and CPU mappings), and the clock that times the switches.
     if (!u[3] && gPreemptMode) {
         NativeAdrenoSubmit::PreemptSetup setup{};
-        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt, NativeAdrenoRegisterTable::gen8()};
+        // gpu-preempt-level=1 is msm's LEVEL 1: the CP also stopped inside a WebKit IB at a bin boundary (record info 7) and resumed it
+        // without its state, stalling the GPU (nm152, nm154). The default 0 switches only at the rings' yields.
+        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt, NativeAdrenoRegisterTable::gen8(),
+                                         bootArg("gpu-preempt-level", 0) == 1 ? 0u : 1u};
         setup.pages.record[0] = gGpuBuffers[5].iova; setup.pages.record[1] = gGpuBuffers[6].iova;
         setup.pages.smmu_info[0] = gGpuBuffers[7].iova; setup.pages.smmu_info[1] = gGpuBuffers[8].iova;
         setup.pages.record_cpu[0] = const_cast<uint8_t *>(gGpuCpu[5]); setup.pages.record_cpu[1] = const_cast<uint8_t *>(gGpuCpu[6]);
@@ -1522,7 +1525,7 @@ void ucStart() {
     if (&native_adreno_import_policy) native_adreno_import_policy = bootArg("gpu-import-policy", 1) ? 1 : 0;
     u[0] = 3;
     native_gpu_power_stage = 0x103;
-    if (bootArg("asteroids-gpu-cp-aperture", 0) == 1) openCpAperture();
+    if (bootArg("asteroids-gpu-cp-aperture", 1) == 1) openCpAperture();
     const unsigned ias = NativeAdrenoGpuContextInputBits();
     gDeviceInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
     u[5] = uint32_t(native_adreno_publish(vm, &gSubmit, &gRing, &clock, &gTimer, &gDeviceInfo, ias, bits));

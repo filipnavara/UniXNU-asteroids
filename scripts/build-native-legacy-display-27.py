@@ -552,7 +552,7 @@ vote_flags = ('-I', str(KITS), '-I', str(soc_kit), '-I', str(hfi_kit), '-I', str
 for stem, extra in [('CpuFreqProbe', ()), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
                     ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen), '-Os')),   # -Os: native code ends one page below the collection's __DATA (ActivityRecorder.c)
                     ('AsteroidsTouchProbe', ('-I', str(geni), '-I', str(KITS))),
-                    ('GpuPowerProbe', adreno_flags + vote_flags)]:
+                    ('GpuPowerProbe', adreno_flags + vote_flags + ('-Os',))]:   # -Os: mostly one-time bring-up; the code window has no slack
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 # WifiNet: sheng's network side of the WiFi module (en0, the wireless framework's requests, DHCP through the packet filter).

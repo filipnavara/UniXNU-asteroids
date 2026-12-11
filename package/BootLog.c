@@ -241,6 +241,8 @@ extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_imp
 extern bool native_adreno_preempt_stats(uint32_t *out) __attribute__((weak_import));
 extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_switch_count __attribute__((weak_import));
+extern volatile uint32_t native_adreno_switch_log[16][34] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_switch_timeout[2][30] __attribute__((weak_import)), native_adreno_switch_timeouts __attribute__((weak_import));
 extern volatile uint32_t native_adreno_prio_log[32][6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_prio_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
@@ -808,6 +810,29 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_switch_count ? native_adreno_switch_count : 0, &native_gpu_preempt ? native_gpu_preempt[0] : 0,
              &native_gpu_preempt ? native_gpu_preempt[3] : 0, &native_gpu_preempt ? native_gpu_preempt[4] : 0, &native_gpu_preempt ? native_gpu_preempt[5] : 0);
     at = put(out, at, cap, row, sizeof row);
+    // The newest three switches (NativeAdrenoPreempt openEvent/closeEvent): [0] number, [1..2] trigger us, [3..4] end us, [5] from | to << 8 |
+    // outcome << 16, [6] CNTL after the trigger, [7] CNTL, [8] RBBM_STATUS, [9] INT_0_STATUS, [10] HW fault, [11] RPTR | WPTR << 16 at the end,
+    // [12..19] both records (rptr, wptr, errno, info) at the trigger, [20..27] at the end, [28..33] ring progress at a timeout.
+    if (&native_adreno_switch_log && &native_adreno_switch_count) {
+      const uint32_t n = native_adreno_switch_count;
+      for (uint32_t k = n > 3 ? n - 3 : 0; k < n; ++k) {
+        char srow[400];
+        volatile uint32_t *r = native_adreno_switch_log[k & 15];
+        int w = snprintf(srow, sizeof srow, "[gpu switch] #%u", r[0]);
+        for (unsigned i = 1; i < 34 && w > 0 && (size_t)w < sizeof srow; ++i) w += snprintf(srow + w, sizeof srow - (size_t)w, " %x", r[i]);
+        at = put(out, at, cap, srow, sizeof srow);
+      }
+    }
+    // A switch the CP never finished (NativeAdrenoSubmit::driveSwitch): the stall words, then CNTL and from/to, then the ring's progress.
+    if (&native_adreno_switch_timeout && &native_adreno_switch_timeouts && native_adreno_switch_timeouts) {
+      for (unsigned e = 0; e < 2 && e < native_adreno_switch_timeouts; ++e) {
+        char trow[360];
+        int w = snprintf(trow, sizeof trow, "[gpu switch timeout] %u of %u:", e + 1, native_adreno_switch_timeouts);
+        for (unsigned k = 0; k < 30 && w > 0 && (size_t)w < sizeof trow; ++k)
+          w += snprintf(trow + w, sizeof trow - (size_t)w, "%s%x", k == 24 ? " | " : " ", native_adreno_switch_timeout[e][k]);
+        at = put(out, at, cap, trow, sizeof trow);
+      }
+    }
     // The newest six GPU priority requests: pid, foreground/background priority (MTLGPUPriority numbering), the task's GPU role then,
     // and how many times that connection had asked before.
     if (&native_adreno_prio_count && native_adreno_prio_count) {
