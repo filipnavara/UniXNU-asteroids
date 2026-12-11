@@ -238,6 +238,11 @@ struct native_adreno_client_text {char name[20]; char text[64];};
 extern struct native_adreno_client_text native_adreno_client_text[8] __attribute__((weak_import));
 // T62 (sheng's iPadOS 27 driver): per-process GPU address spaces and hang recovery (NativeAdrenoPublish.cpp, NativeAdrenoSmmuMemory.cpp).
 extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
+extern bool native_adreno_preempt_stats(uint32_t *out) __attribute__((weak_import));
+extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_switch_count __attribute__((weak_import));
+extern volatile uint32_t native_adreno_prio_log[32][6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_prio_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_table_pages[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery[8] __attribute__((weak_import));
@@ -789,6 +794,31 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_table_pages ? native_adreno_table_pages[1] : 0, &native_adreno_table_pages ? native_adreno_table_pages[2] : 0,
              &native_adreno_table_pages ? native_adreno_table_pages[3] : 0, &NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0);
     at = put(out, at, cap, row, sizeof row);
+  }
+  // [gpu preempt] (sheng's row): the CP switch between the two rings (NativeAdrenoPreempt): counters, the ring the CP runs, a switch in
+  // flight, the control register now, checkCpSwitch's steps, the rings' records, then the board's CP_SW interrupts (GpuPowerProbe.cpp
+  // native_gpu_preempt [1..2]) and its setup ([0] setPreemption, [3] ring 1 attach, [4..5] setPreempt).
+  if (&native_adreno_preempt_stats) {
+    uint32_t v[26] = {0};
+    char row[420];
+    const bool on = native_adreno_preempt_stats(v);
+    snprintf(row, sizeof row, "[gpu preempt] %s trig %u done %u skip %u fault %u disjoint %u wptr %u last %uus | loaded %u flight %u cntl %x | check %x %x %x %x %x f%u | dead %u rescues %u | rec0 rptr %x wptr %x err %x info %x | rec1 rptr %x wptr %x err %x info %x | cpsw irq %u last %x | switches logged %u | setup %x ring1 %x set %x/%x",
+             on ? "on" : "off/busy", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25],
+             &native_gpu_preempt ? native_gpu_preempt[1] : 0, &native_gpu_preempt ? native_gpu_preempt[2] : 0,
+             &native_adreno_switch_count ? native_adreno_switch_count : 0, &native_gpu_preempt ? native_gpu_preempt[0] : 0,
+             &native_gpu_preempt ? native_gpu_preempt[3] : 0, &native_gpu_preempt ? native_gpu_preempt[4] : 0, &native_gpu_preempt ? native_gpu_preempt[5] : 0);
+    at = put(out, at, cap, row, sizeof row);
+    // The newest six GPU priority requests: pid, foreground/background priority (MTLGPUPriority numbering), the task's GPU role then,
+    // and how many times that connection had asked before.
+    if (&native_adreno_prio_count && native_adreno_prio_count) {
+      char prio[200]; const uint32_t n = native_adreno_prio_count;
+      int w = snprintf(prio, sizeof prio, "[gpu prio] n=%u", n);
+      for (uint32_t k = 0; k < 6 && k < n && w > 0 && (size_t)w < sizeof prio; ++k) {
+        volatile uint32_t *r = native_adreno_prio_log[(n - 1 - k) & 31];
+        w += snprintf(prio + w, sizeof prio - (size_t)w, " %u:%u/%u r%u t%u", r[0], r[1], r[2], r[3], r[5]);
+      }
+      at = put(out, at, cap, prio, sizeof prio);
+    }
   }
   // [gpu recovery] (sheng's row, without the board restart: this board registers none): msm hangcheck (NativeAdrenoSubmit::recover):
   // hangs found, restarts, failed restarts, the last hung fence, the last restart's IOReturn, submissions replayed, hangs with a guilty

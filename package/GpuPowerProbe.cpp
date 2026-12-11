@@ -592,7 +592,8 @@ void gpuHwInit() {
 // Mode 14: the rest of a8xx hw_init through cp_init, then one command. The secure-mode exit (zap shader or
 // SECVID_TRUST_CNTL), GMEM_PROTECT after it, hwcg and the OOB clear are later stages.
 //   1 CP_SQE_INSTR_BASE; the ring (NativeAdrenoRing on the gen8 table: RB_BASE, RB_CNTL 32 KiB / block 32, RPTR shadow
-//     at memptrs+0, WPTR 0, the fence scratch); CP_RB_RPTR_ADDR_BV at memptrs+8; one ring, so no preemption setup
+//     at memptrs+0, WPTR 0, the fence scratch); CP_RB_RPTR_ADDR_BV at memptrs+8; with gpu-preempt the second ring and the
+//     preemption records
 //   2 CP_SQE_CNTL 1, then a8xx_cp_init (CP_THREAD_CONTROL, CP_ME_INIT) with the power-up list still zero, as Linux
 //     sends it (a8xx_patch_pwrup_reglist runs after cp_init); the fence within 200 ms
 //   3 CP_MEM_WRITE (opcode 0x3d) of 0x5e9a810 into the scratch page, and its fence
@@ -619,6 +620,34 @@ int ringRead(void *, uint32_t reg, uint32_t *value) {
     return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
 }
 int ringBarrier(void *) {return gColdDevice.io.barrier(gColdDevice.io.cookie);}
+// The CP's ring preemption (gpu-preempt, after UniXNU-sheng's GpuPowerProbe.cpp and a8xx_preempt.c). a8xx_preempt_trigger writes the
+// context-switch registers as fenced writes whose drop GMU_AHB_FENCE_STATUS reports in bit 1 (a6xx_fenced_write(..., BIT(1))): write
+// again for up to about 2 ms while the keepalive vote, already held, wakes the GPU domain.
+int preemptWrite(void *, uint32_t reg, uint32_t value) {
+    ShengGmuIo &io = gColdDevice.io;
+    for (unsigned tries = 0; tries < 200; ++tries) {
+        uint32_t fence = 0;
+        if (io.write32(io.cookie, ShengGmuGpu, size_t(reg) * 4, value) || io.barrier(io.cookie) ||
+            io.read32(io.cookie, ShengGmuCore, GPB_GMU_AHB_FENCE_STATUS, &fence)) return 1;
+        if (!(fence & 2)) return 0;
+        IODelay(10);
+    }
+    return 1;
+}
+// The keepalive vote (GMU_PWR_COL_PREEMPT_KEEPALIVE, an a6xx_gmu.xml dword offset) in the GMU's window.
+int gmuWrAt(void *, uint32_t dword, uint32_t value) {
+    ShengGmuIo &io = gColdDevice.io;
+    return io.write32(io.cookie, ShengGmuCore, GPB_GMU_REG(dword), value);
+}
+// gpu-preempt: 0 one ring (the default: in one of two boots with gpu-preempt=2 asteroids-gpu-cp-aperture=1, 109 switches finished and
+// then ring 1's job stopped mid-IB with a switch pending, and this board has no GPU restart), 1 a second ring for the low and disabled queues, 2 the normal ones
+// there too, so the compositor's high-priority frames preempt app work. The driver splits the rings only in table mode 2 (the CP's table
+// switch, asteroids-gpu-cp-aperture=1). native_gpu_preempt: [0] setPreemption's status (0xff not asked), [1] CP_SW interrupts, [2] the
+// last such INT_0_STATUS, [3] ring 1 attach, [4..5] setPreempt of ring 0 / 1.
+extern "C" {volatile uint32_t native_gpu_preempt[8] = {0xff};}
+extern "C" bool native_adreno_preempt_irq() __attribute__((weak_import));   // NativeAdrenoPublish.cpp
+NativeAdrenoRing gRing1;
+unsigned gPreemptMode;
 // Ring, memptrs and lists are Normal non-cacheable on both sides (GPU MAIR 0, CPU write-combine): ordering only.
 int ringPublish(void *, const volatile uint32_t *, size_t) {return ringBarrier(nullptr);}
 int ringAcquire(void *, volatile uint32_t *, size_t) {return ringBarrier(nullptr);}
@@ -657,6 +686,10 @@ int ringIdle(void *) {
 // a8xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before the EOI, so the level line drops. A storm (the
 // line high with nothing to clear) masks the GPU interrupts instead of holding the boot CPU; the waiters then time out each pause.
 void gpuTimeFences();
+static thread_call_t gPreemptCall;
+static void finishPreemption(thread_call_param_t, thread_call_param_t) {
+    if (native_adreno_preempt_irq) (void)native_adreno_preempt_irq();
+}
 void gpuIrq(void *) {
     uint32_t status = 0;
     ringRead(nullptr, A810_RBBM_INT_0_STATUS, &status);
@@ -666,6 +699,13 @@ void gpuIrq(void *) {
     gpuTimeFences();
     gIrqEmpty = status ? 0 : gIrqEmpty + 1;
     if (gIrqEmpty > 100000) {ringWrite(nullptr, A810_RBBM_INT_0_MASK, 0); ringBarrier(nullptr);}
+    // The CP finished a ring switch (CP_SW, as a8xx_irq's a8xx_preempt_irq): the driver gives the ring it moved to its write pointer.
+    // That takes the submission lock, so it runs on a thread call, not here.
+    if (status & A810_RBBM_INT_0_MASK_CP_SW) {
+        native_gpu_preempt[1] = native_gpu_preempt[1] + 1;
+        native_gpu_preempt[2] = status;
+        if (gPreemptCall) thread_call_enter(gPreemptCall);
+    }
     // As UniXNU-sheng's gpuIrq (0215f34): the driver's completion pass retires finished jobs and wakes the fence waiters whose fence the
     // CP wrote (bit 20). Without it the driver's waiters never saw an interrupt and paused on the board's clock, so T39b's waits woke
     // late. The wakeup below serves this file's own waits.
@@ -808,6 +848,24 @@ void cpStart() {
     gRing.setTimeline(bootArg("gpu-timeline", bootArg("diag", 0) == 1 ? 1 : 0) != 0);
     if (ringWrite(nullptr, A810_CP_RB_RPTR_ADDR_BV, uint32_t(bv_rptr)) ||
         ringWrite(nullptr, A810_CP_RB_RPTR_ADDR_BV + 1, uint32_t(bv_rptr >> 32))) {IOLog("ASTEROIDS GPU: cp BV rptr write failed\n"); return;}
+    // The second ring and both rings' preemption state, before CP_SQE_CNTL as sheng's board: ring 1's memory (no CP_RB_* register; the CP
+    // learns it from its record on a switch), then each ring's record, SMMU info page and BV read-pointer shadow. A failure keeps one ring.
+    gPreemptMode = bootArg("gpu-preempt", 0);
+    if (gPreemptMode == 1 || gPreemptMode == 2) {
+        IOReturn st = gRing1.setRegisters(gen8);
+        if (!st) st = gRing1.attachSecondary(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[9]), gGpuBuffers[9].bytes, gGpuBuffers[9].iova,
+                                             const_cast<uint8_t *>(gGpuCpu[10]), gGpuBuffers[10].bytes, gGpuBuffers[10].iova);
+        native_gpu_preempt[3] = uint32_t(st);
+        if (!st) {
+            gRing1.setTimeline(bootArg("gpu-timeline", bootArg("diag", 0) == 1 ? 1 : 0) != 0);
+            native_gpu_preempt[4] = uint32_t(gRing.setPreempt(gGpuBuffers[5].iova, gGpuBuffers[7].iova, gGpuBuffers[2].iova + 8));
+            native_gpu_preempt[5] = uint32_t(gRing1.setPreempt(gGpuBuffers[6].iova, gGpuBuffers[8].iova, gGpuBuffers[10].iova + 8));
+        }
+        if (st || native_gpu_preempt[4] || native_gpu_preempt[5]) gPreemptMode = 0;
+        IOLog("ASTEROIDS GPU: preempt ring1 %x setPreempt %x/%x record %llx/%llx smmu %llx/%llx ring1 %llx -> mode %u\n",
+              native_gpu_preempt[3], native_gpu_preempt[4], native_gpu_preempt[5], gGpuBuffers[5].iova, gGpuBuffers[6].iova,
+              gGpuBuffers[7].iova, gGpuBuffers[8].iova, gGpuBuffers[9].iova, gPreemptMode);
+    } else gPreemptMode = 0;
     cpState("before");
     native_gpu_power_stage = 0xd2;
     if (ringWrite(nullptr, A810_CP_SQE_CNTL, A810_INIT_CP_SQE_CNTL)) {IOLog("ASTEROIDS GPU: cp SQE_CNTL write failed\n"); return;}
@@ -1439,6 +1497,19 @@ void ucStart() {
     native_gpu_power_stage = 0x102;
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     u[3] = uint32_t(gSubmit.attach(vm, &gRing));
+    // The CP's switch between the two rings: the gen8 context-switch registers through the GPU's window (fenced), the GMU's keepalive
+    // vote, each ring's record and SMMU info page (GPU addresses and CPU mappings), and the clock that times the switches.
+    if (!u[3] && gPreemptMode) {
+        NativeAdrenoSubmit::PreemptSetup setup{};
+        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt, NativeAdrenoRegisterTable::gen8()};
+        setup.pages.record[0] = gGpuBuffers[5].iova; setup.pages.record[1] = gGpuBuffers[6].iova;
+        setup.pages.smmu_info[0] = gGpuBuffers[7].iova; setup.pages.smmu_info[1] = gGpuBuffers[8].iova;
+        setup.pages.record_cpu[0] = const_cast<uint8_t *>(gGpuCpu[5]); setup.pages.record_cpu[1] = const_cast<uint8_t *>(gGpuCpu[6]);
+        setup.pages.smmu_cpu[0] = const_cast<uint8_t *>(gGpuCpu[7]); setup.pages.smmu_cpu[1] = const_cast<uint8_t *>(gGpuCpu[8]);
+        setup.now = ringNow; setup.clock = nullptr; setup.mode = gPreemptMode;
+        native_gpu_preempt[0] = uint32_t(gSubmit.setPreemption(&gRing, &gRing1, setup, true));
+        IOLog("ASTEROIDS GPU: preempt setPreemption %x mode %u\n", native_gpu_preempt[0], gPreemptMode);
+    }
     u[4] = uint32_t(NativeAdrenoTimer::setRegisters(NativeAdrenoRegisterTable::gen8()));
     if (!u[4]) u[4] = uint32_t(gTimer.attach(&gTimerIo, NativeAdrenoTimeCp));
     uint64_t t0 = 0, t1 = 0;
@@ -1630,6 +1701,8 @@ void irqAttach() {
     const unsigned us = bootArg("gpu-pause-us", 1000);
     if (us >= 20 && us <= 100000) gPauseUs = us;
     uint64_t router = ~0ull;
+    if (native_adreno_preempt_irq && !gPreemptCall)
+        gPreemptCall = thread_call_allocate_with_options(finishPreemption, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(kGpuIntid, false, gpuIrq, nullptr, &q[1], &router)) : 0xdead;
     gIrqAttached = q[0] == 0;
     IOSleep(20);
