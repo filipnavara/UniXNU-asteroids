@@ -78,21 +78,27 @@ extern "C" void cpu_top_sample(void) {
     if (t->snaps < kSnaps) ++t->snaps;
 }
 
-// Rows for the boot log: the 12 processes with the most CPU since they started, then the 12 busiest over the last minute (the oldest kept
-// snapshot to the newest), as a share of one CPU. Returns the number of rows.
+// Rows for the boot log: the 12 processes with the most CPU since they started, the 12 busiest over the last minute (the oldest kept
+// snapshot to the newest) and the 18 busiest over the last 10 s (the previous snapshot to the newest), as a share of one CPU, then the
+// last 10 s summed over every process and over those not listed. Returns the number of rows.
 extern "C" unsigned cpu_top_rows(char rows[][160], unsigned max) {
     Table *t = gTop;
     if (!t || !t->round || max < 2) return 0;
-    const unsigned now = t->round % kSnaps, old = t->snaps >= kSnaps ? (t->round + 1) % kSnaps : 1u % kSnaps;
-    uint64_t windowNs = 0;
-    if (t->snaps > 1 && t->at[now] > t->at[old]) absolutetime_to_nanoseconds(t->at[now] - t->at[old], &windowNs);
+    const unsigned now = t->round % kSnaps, minuteOld = t->snaps >= kSnaps ? (t->round + 1) % kSnaps : 1u % kSnaps,
+                   tenOld = (t->round + kSnaps - 1) % kSnaps;
     unsigned n = 0;
-    for (unsigned pass = 0; pass < 2 && n < max; ++pass) {
-        // Selection by repeated maximum: 12 picks over at most 640 entries.
+    uint64_t listedTen = 0, windowNs = 0;
+    for (unsigned pass = 0; pass < 3 && n < max; ++pass) {
+        const unsigned old = pass == 2 ? tenOld : minuteOld;
+        windowNs = 0;
+        if (t->snaps > 1 && t->at[now] > t->at[old]) absolutetime_to_nanoseconds(t->at[now] - t->at[old], &windowNs);
+        // Selection by repeated maximum: 12 or 18 picks over at most 640 entries.
         bool taken[kProcs] = {};
-        int used = snprintf(rows[n], 160, pass ? "[cpu top 1min] %us window, %% of one CPU:" : "[cpu top] CPU s since start:",
-                            unsigned(windowNs / 1000000000ull));
-        for (unsigned k = 0; k < 12; ++k) {
+        static const char *const heads[] = {"[cpu top] CPU s since start:", "[cpu top 1min] %us window, %% of one CPU:",
+                                            "[cpu top 10s] %us window, %% of one CPU:"};
+        static const char *const more[] = {"[cpu top] +", "[cpu top 1min] +", "[cpu top 10s] +"};
+        int used = snprintf(rows[n], 160, heads[pass], unsigned(windowNs / 1000000000ull));
+        for (unsigned k = 0; k < (pass == 2 ? 18u : 12u); ++k) {
             unsigned best = kProcs;
             uint64_t bestV = 0;
             for (unsigned i = 0; i < kProcs; ++i) {
@@ -103,6 +109,7 @@ extern "C" unsigned cpu_top_rows(char rows[][160], unsigned max) {
             }
             if (best == kProcs) break;
             taken[best] = true;
+            if (pass == 2) listedTen += bestV;
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(bestV, &ns);
             const Entry &e = t->e[best];
@@ -114,12 +121,27 @@ extern "C" unsigned cpu_top_rows(char rows[][160], unsigned max) {
             const size_t len = strlen(item);
             if (size_t(used) + len >= 158) {   // continue on a new row
                 if (++n >= max) return n;
-                used = snprintf(rows[n], 160, pass ? "[cpu top 1min] +" : "[cpu top] +");
+                used = snprintf(rows[n], 160, "%s", more[pass]);
             }
             memcpy(rows[n] + used, item, len + 1);
             used += int(len);
         }
         ++n;
+    }
+    if (n < max && windowNs) {
+        uint64_t all = 0;
+        unsigned procs = 0;
+        for (unsigned i = 0; i < kProcs; ++i) {
+            const Entry &e = t->e[i];
+            if (!e.pid || t->round - e.seen > 1) continue;
+            ++procs;
+            all += e.snap[now] > e.snap[tenOld] ? e.snap[now] - e.snap[tenOld] : 0;
+        }
+        uint64_t allNs = 0, restNs = 0;
+        absolutetime_to_nanoseconds(all, &allNs);
+        absolutetime_to_nanoseconds(all > listedTen ? all - listedTen : 0, &restNs);
+        snprintf(rows[n++], 160, "[cpu top 10s] all %u processes %u%% of one CPU, not listed %u%%", procs, unsigned(allNs * 100 / windowNs),
+                 unsigned(restNs * 100 / windowNs));
     }
     if (t->overflow && n < max) snprintf(rows[n++], 160, "[cpu top] table full: %u processes not tracked", t->overflow);
     return n;

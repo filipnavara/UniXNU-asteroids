@@ -858,10 +858,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[4] : 0);
     at = put(out, at, cap, row, sizeof row);
   }
-  // [cpu top] CPU time per process (CpuTopProbe.cpp): the 12 with the most since they started, then the 12 busiest in the last minute.
+  // [cpu top] CPU time per process (CpuTopProbe.cpp): the 12 with the most since they started, the 12 busiest in the last minute, then the
+  // 18 busiest and the total over the last 10 s.
   if (&cpu_top_rows) {
-    static char top[8][160];
-    const unsigned n = cpu_top_rows(top, 8);
+    // On the heap: up to 12 rows with the 10 s window, and __DATA has no room for a larger array.
+    static char (*top)[160];
+    if (!top) top = (char (*)[160])IOMallocZero(12 * 160);
+    const unsigned n = top ? cpu_top_rows(top, 12) : 0;
     for (unsigned i = 0; i < n; ++i) at = put(out, at, cap, top[i], 160);
   }
   // [gpu hang power] the GPU around each of the first four hangs (NativeAdrenoPublish.cpp native_adreno_hang_power): busy share over
