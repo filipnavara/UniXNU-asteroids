@@ -1,5 +1,10 @@
 # UniXNU-asteroids
 
+> [!IMPORTANT]
+> This repository is archived. Development continues at
+> [rootstockos/UniXNU-asteroids](https://github.com/rootstockos/UniXNU-asteroids) (branch `main`), together with the other
+> repositories of the port: [github.com/rootstockos](https://github.com/rootstockos).
+
 [UniXNU](https://github.com/UniXNU/UniXNU) device repository for the **Nothing Phone (3a)** (`asteroids`, Qualcomm
 SM7635 "Volcano"). Work in progress: not hardware-complete, and nothing here is meant to be flashed yet (images are booted with
 `fastboot boot`; the OS lives in `userdata`).
